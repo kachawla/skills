@@ -9,13 +9,18 @@ and PRs waiting for your review across accessible GitHub repositories. It separa
 authored PRs by feedback, review, readiness, and blockers, and reports actionable
 direct or explicitly assigned reviews.
 
-Every check shows full tables, including unchanged PRs, with evidence-backed
+Every report shows full tables, including unchanged PRs, with evidence-backed
 status, GitHub links, current direct reviewers, and exact Copilot session links
 when available. The **Direct reviewers** column lists only current individual
 review requests as `@login` values, not teams or past reviewers. Missing reviewer
 evidence is marked stale or unknown, not **None**. Starting
 the monitor runs a check immediately and enables hourly checks by default.
 An explicit one-time check does not create or change a schedule.
+
+Scheduled checks run in a nested watcher chat session on the cheapest available
+model, so the session you start from (often on an expensive model) does not pay
+for every check. The watcher messages that session only when something changed
+or needs you, and then sends the full tables. Checks with no changes stay silent.
 
 ### Using the skill
 
@@ -68,10 +73,13 @@ replacing it. Start a new Copilot app session if the skill is not yet discovered
 - Copilot session scheduling tools (`get_session_automation` and
   `save_session_automation`) for automatic monitoring, and
   `list_sessions_and_chats` for exact session links.
+- Copilot session tools (`create_session`, `send_session_message`, and
+  `archive_session`) to run checks in a low-cost watcher session.
 
 Without scheduling tools, the skill can run an immediate check but cannot enable
-automatic checks. Session links are never guessed; unmatched sessions are shown
-as **Not found**.
+automatic checks. Without `create_session`, scheduled checks run in the session
+you start from, as in earlier versions. Session links are never guessed;
+unmatched sessions are shown as **Not found**.
 
 ### Manual installation (fallback)
 
@@ -119,7 +127,8 @@ address, not the account being monitored.
 
 ### Example prompts
 
-Use these in the Copilot app session that should own the monitor:
+Use these in the Copilot app session that should own the monitor. Later requests
+are forwarded to its watcher session:
 
 | Action | Prompt |
 |---|---|
@@ -130,15 +139,18 @@ Use these in the Copilot app session that should own the monitor:
 | Stop | `Stop my PR status monitor.` |
 
 Continuing an existing monitor preserves its cadence unless you ask to change
-it. Stopping removes only this monitor's schedule and preserves its history.
-Installing the skill alone does not start monitoring.
+it. Stopping removes only this monitor's schedule, preserves its history, and
+archives the watcher session. A monitor started with an earlier version of the
+skill moves to a watcher session, with its history, the next time you start,
+check, or change it. Installing the skill alone does not start monitoring.
 
 ### Safety and scope
 
 The monitor is read-only on GitHub. It never changes PRs, comments, stages or
 submits reviews, resolves threads, requests reviews, reruns checks, pushes, or
-merges. It stores monitoring state in the owning session's persistent `files/`
-directory, not in this repository.
+merges. It stores monitoring state in the persistent `files/` directory of the
+watcher session (or the owning session, when no watcher can be created), not in
+this repository.
 
 It excludes target repositories owned by the configured user and target
 repositories that are forks. Upstream PRs remain eligible when their source

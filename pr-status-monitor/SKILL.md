@@ -1,6 +1,6 @@
 ---
 name: pr-status-monitor
-description: Track all my open GitHub pull requests and PRs waiting for my review, with automatic recurring monitoring and configurable frequency (hourly by default). Use when asked for my PR status, my open PRs, PRs pending feedback, PRs ready to merge, PRs waiting for my review or re-review, or to run or schedule the combined PR monitor. Excludes personal repositories and fork targets. Reports full tables with exact session links. Read-only, never changes PRs or submits reviews.
+description: Track all my open GitHub pull requests and PRs waiting for my review, with automatic recurring monitoring and configurable frequency (hourly by default). Use when asked for my PR status, my open PRs, PRs pending feedback, PRs ready to merge, PRs waiting for my review or re-review, or to run or schedule the combined PR monitor. Excludes personal repositories and fork targets. Reports full tables with exact session links. The recurring checks run in a nested watcher session on a low-cost model. Read-only, never changes PRs or submits reviews.
 ---
 
 # PR status monitor
@@ -16,6 +16,11 @@ and automatically set up recurring checks every 60 minutes unless they select
 another frequency. Honor explicit one-time requests without scheduling.
 Reuse an existing monitor and preserve its cadence unless the user changes it.
 Never silently replace an unrelated automation.
+
+The recurring checks run in a nested watcher session on a low-cost model, not in
+the session the user starts from. That session usually does other work on an
+expensive model, so it hears from the watcher only when something changed or
+needs the user. See "Scheduling".
 
 ## Account setup
 
@@ -64,7 +69,9 @@ verified account instead of merging their state.
 
 ## State and portability
 
-Keep state in the current session's persistent `files/` directory:
+Keep state in the persistent `files/` directory of the session that runs the
+checks: the watcher session, or the owning session when the monitor runs there
+(see "Scheduling"):
 
 - `open-pr-status-state.json`: active authored entries, archived entries,
   classifications, reasons, blockers, counts, events, and last successful check.
@@ -76,7 +83,8 @@ Keep state in the current session's persistent `files/` directory:
 
 Reuse existing state when continuing a monitor. In a new session, take a baseline
 without presenting old events as new. Do not copy another session's state unless
-the user requests migration. Do not embed absolute paths, temporary output paths,
+the user requests migration or an older monitor is moving to a watcher (see
+"Moving an older monitor"). Do not embed absolute paths, temporary output paths,
 current PR numbers, or hardcoded per-PR classifications in reusable logic.
 
 Retain heads, review and comment IDs, timestamps, thread states, pending drafts,
@@ -85,7 +93,8 @@ triggers, and archived completion history. Preserve original assignment evidence
 as well as the latest observed state.
 
 Store the selected frequency as `intervalMinutes` in both manifests
-(`60` by default). Keep `lastAttemptAt`,
+(`60` by default). A watcher also stores the owning session's ID as
+`creatorSessionId`. Keep `lastAttemptAt`,
 `lastCheckedAt`, stale flags, and errors distinct. Stage collection and
 classification before committing a run. Use atomic file replacement.
 
@@ -235,11 +244,17 @@ links and label them stale.
 
 ## Reporting
 
-Always show the **full lists**, including unchanged entries. Never substitute
-counts, changed-only rows, or "No PR status changes" for the tables.
+Always show the **full lists**, including unchanged entries, in every report the
+user sees. Never substitute counts, changed-only rows, or "No PR status changes"
+for the tables.
 
-Lead with the timestamp and meaningful changes. If nothing meaningful changed,
-say so briefly, then still show all rows.
+Lead with the timestamp and meaningful changes. If a report is due and nothing
+meaningful changed (for example, an explicit check), say so briefly, then still
+show all rows.
+
+A watcher's scheduled check sends a report to the owning session only when
+something meaningful changed or needs the user. Otherwise it sends nothing. See
+"Each scheduled check".
 
 Group all authored open PRs by the four classifications. Use one row per PR:
 
@@ -267,55 +282,241 @@ is not highlighted repeatedly.
 
 ## Scheduling
 
+Two sessions take part:
+
+- The **owning session** is the one the user starts the monitor from. It usually
+  runs on an expensive model, so it does not run scheduled checks.
+- The **watcher** is a nested chat session on a low-cost model. It holds the
+  state, runs every check, owns the recurring automation, and messages the owning
+  session only when something changed or needs the user.
+
+Name the watcher `PR status monitor (<login>)` with the verified `githubLogin`,
+cut to 40 characters if longer. Keep one monitor per account.
+
+### Finding the monitor
+
+Every request (start, check, frequency change, stop, or explicit assignment)
+starts here, in the owning session:
+
+1. Verify the account as described in "Account setup". Stop on an account
+   mismatch or authentication failure.
+2. Call `list_sessions_and_chats` and look for an active session with the
+   watcher name. If this session coordinates it, confirm with
+   `get_session_automation` and its `session_id` that it still has this
+   monitor's schedule. If the schedule is missing, archive that watcher with
+   `archive_session` and treat it as absent.
+3. Call `get_session_automation` for this session and note whether its
+   automation is this monitor (an older monitor).
+
+Then route the request:
+
+- **A watcher exists:** use it, as in "Requests after start". If this session
+  also has an older monitor, clear this session's automation, since the watcher
+  already holds the state.
+- **No watcher, older monitor here, `create_session` available:** for start,
+  check now, or a frequency change, follow "Moving an older monitor". For stop,
+  clear this session's automation. For an explicit "run once without changing
+  any schedule", run one check here and do not move the monitor. Record an
+  explicit review assignment in this session's state, as before.
+- **No watcher and no older monitor:** for start, follow "Starting the monitor".
+  For a one-time check, run one check here without creating a watcher or a
+  schedule. For a frequency change or stop, say no monitor is running.
+- **`create_session` not available:** follow "Monitor in the owning session".
+
 ### Starting the monitor
 
-1. Inspect `get_session_automation` before creating a schedule.
-2. If the user gave a frequency, use it. Otherwise default to 60 minutes.
+In the owning session:
+
+1. If the user gave a frequency, use it. Otherwise default to 60 minutes.
    Do not ask for a frequency before starting unless their requested cadence
    is ambiguous or unsupported.
-3. If this session already has this PR monitor, reuse it and its frequency.
-   Change that frequency only when the user asks. If another automation occupies
-   the session, use `ask_user` to request permission before replacing it.
-4. Run both watches immediately. Attach the recurring automation even if the
-   first collection fails transiently, preserving stale/error state for retries.
-   Stop setup on account mismatch or authentication failure.
-5. Use `save_session_automation` with `interval: "minutes"` and
-   `every_minutes` set to the selected positive whole number of minutes.
-6. Verify the saved schedule with `get_session_automation`, then persist its
-   ID and selected `intervalMinutes` in both manifests. On scheduling failure,
-   report the failure; do not claim recurring monitoring is active.
-7. Confirm the cadence briefly and state that the user can change it, for example:
-   "Monitoring every hour. Say 'change frequency to 30 minutes' to adjust it."
+2. Create the watcher with `create_session`:
+   - `session_kind: "chat"` and `name` set to the watcher name. It only needs
+     `gh`, so it gets no checkout.
+   - `coordinate_with_creator: true`, so it can message this session.
+   - No `notify_on_idle`. Idle notices would wake this session after every check.
+   - `kickoff.model`: the cheapest model `create_session` lists.
+   - `kickoff.mode: "autopilot"`, so a check never stops on a permission prompt.
+   - `kickoff.prompt`: the template below, filled in.
+3. Tell the user in one sentence what is monitored, how often, and in which
+   session, linking the session with its returned `app_url` when available. The
+   watcher sends the first full report when its first check finishes.
 
-An explicit "run once" or "check now" request performs a check without creating
-or changing a schedule. A scheduled invocation runs the watches only: it must
-not recreate the automation, reset its timer, or ask setup questions.
+Leave any unrelated automation in this session alone; the watcher does not need
+this session's automation slot. If `create_session` fails, report the error and
+do not schedule checks in this session unless the user asks.
+
+Kickoff template:
+
+```text
+The user asked to monitor their pull requests with pr-status-monitor (GitHub
+login: <login>, every <N> minutes). Use the pr-status-monitor skill and run its
+"Watcher setup" steps. Report to the session that created you, and only when
+something changed or needs the user.
+```
+
+When moving an older monitor, add this line to the kickoff:
+
+```text
+Previous state directory: <absolute files/ path of the owning session>. Copy its
+monitor state before the first check.
+```
+
+### Watcher setup
+
+In the watcher:
+
+1. Run `gh api user --jq .login` and require it to match the kickoff login. If
+   the kickoff names a previous state directory, also require it to match the
+   `githubLogin` saved there. On a mismatch or authentication failure, write
+   nothing, report the problem to the owning session, and stop.
+2. If the kickoff names a previous state directory, copy the monitor state files
+   listed in "State and portability" from it into this session's `files/`
+   directory. Continue from that state; do not report old events as new.
+3. Save `githubLogin`, `intervalMinutes`, and `creatorSessionId` (the session
+   that created you) in both manifests.
+4. Run both watches immediately: collection, classification, session links, and
+   persistence.
+5. Attach the recurring automation with `save_session_automation`,
+   `interval: "minutes"`, `every_minutes` set to the selected positive whole
+   number of minutes, and the durable prompt below. Attach it even if the first
+   collection failed transiently, preserving stale/error state for retries.
+6. Verify the saved schedule with `get_session_automation`, then persist its ID
+   and `intervalMinutes` in both manifests.
+7. Send the owning session one message with `send_session_message`: the full
+   report from step 4, then the cadence and how to change it, for example
+   "Monitoring every hour. Say 'change frequency to 30 minutes' to adjust it."
+   If the automation failed, send the error instead, say that recurring
+   monitoring is not active, and stop.
+
+When the owning session receives a setup failure, it tells the user and archives
+the watcher with `archive_session`, so a later start creates a fresh one.
+
+### Each scheduled check
+
+In the watcher, run both watches with the same collection, classification,
+session-link, and persistence steps. A scheduled invocation must not recreate the
+automation, reset its timer, or ask setup questions. For a monitor in the owning
+session, report the full lists on every check instead of following the bullets
+below.
+
+- If nothing meaningful changed, send nothing to the owning session. End the turn
+  with one line ("No PR status changes.").
+- If something meaningful changed or needs the user, send the owning session one
+  message with `send_session_message` containing the full report described in
+  "Reporting". Then update the deduplication markers.
+- Report a new account, authentication, or persistent collection problem once,
+  with the last-verified timestamp. Do not repeat it on later checks until it
+  changes or clears.
+
+### Requests after start
+
+In the owning session:
+
+- When a watcher report arrives, show it to the user as sent, with the full
+  tables. Do not reply to the watcher to acknowledge it.
+- **Start again:** tell the user which session already runs the monitor and its
+  frequency. Forward a new frequency if they gave one.
+- **Change frequency:** resolve the new duration as described in "Changing
+  frequency", then forward it to the watcher with `send_session_message`.
+- **Check now or run once:** forward the request.
+- **Explicit review assignment:** when the user directly asks for review or
+  re-review of an exact PR, forward the PR, the user's instruction, and the
+  verified review-session association so the watcher can record it as described
+  in "Explicit user assignment".
+- **Stop:** forward it to the watcher.
+- When the watcher reports that it stopped, tell the user, then archive it with
+  `archive_session`.
+
+Forward requests to an existing watcher even from a session that did not create
+it. The watcher still reports to the session that created it, so tell the user
+where replies will appear. `archive_session` only works from the creating
+session; elsewhere, tell the user which session to archive.
+
+In the watcher:
+
+- **Check now:** run a check without changing the schedule and send the full
+  report, even if nothing changed.
+- **Change frequency:** update the automation as described in "Changing
+  frequency", then confirm the new cadence to the owning session.
+- **Explicit review assignment:** record it only with the forwarded user
+  instruction, exact PR, and verified review-session association, then confirm.
+  GitHub activity alone is not assignment evidence.
+- **Stop:** follow "Stopping".
 
 ### Changing frequency
 
 Support requests such as "every 30 minutes", "every 2 hours", or "change frequency".
 Normalize durations to positive whole minutes. If no duration is supplied, use
-`ask_user` with choices "Every 30 minutes", "Every hour (Recommended)",
-"Every 2 hours", and "Every day". Allow a custom duration through freeform input.
-Ask for clarification rather than rounding unsupported durations silently.
+`ask_user` in the owning session with choices "Every 30 minutes", "Every hour
+(Recommended)", "Every 2 hours", and "Every day". Allow a custom duration through
+freeform input. Ask for clarification rather than rounding unsupported durations
+silently.
 
-Read the current automation, verify it is this monitor, and update it in place
-using its returned ID. Preserve its prompt, scope, state directory, and history.
-Verify the saved cadence before updating `intervalMinutes` in both manifests.
-Do not create a second monitor. "Stop monitoring" clears only this monitor's
-automation, preserves its history, and does not recreate it on a later one-time
-check.
+In the session that holds the automation, read the current automation, verify it
+is this monitor, and update it in place. Preserve its prompt, scope, state
+directory, and history. Verify the saved cadence before updating
+`intervalMinutes` in both manifests. Do not create a second monitor.
+
+### Stopping
+
+The monitor stops only when the user asks. The watcher clears its automation
+(`save_session_automation` with `clear: true`), preserves its history, and
+messages the owning session that it stopped. A later one-time check does not
+recreate the automation.
+
+### Moving an older monitor
+
+Earlier versions of this skill attached the automation to the owning session.
+Move it so only one schedule is ever active:
+
+1. Save this session's current automation prompt and cadence, then clear it
+   (`save_session_automation` with `clear: true`) and confirm it is gone with
+   `get_session_automation`.
+2. Create the watcher as in "Starting the monitor", keeping the saved cadence
+   unless the user is changing it, and add the previous state directory line to
+   the kickoff. Tell the user the monitor is moving to the watcher.
+3. If the watcher reports a setup failure, or `create_session` fails, restore
+   this session's automation with the saved prompt and cadence, verify it, and
+   report the error.
+
+A scheduled check of an older monitor does not move itself; it runs as before
+until the user next starts, checks, or changes the monitor.
+
+### Monitor in the owning session
+
+Use this only when `create_session` is not available. Run the monitor in the
+owning session as follows:
+
+1. If this session already has this monitor, reuse it and its frequency. If
+   another automation occupies the session, use `ask_user` to request permission
+   before replacing it.
+2. Run both watches immediately and report the full lists.
+3. Attach the recurring automation and verify it as in "Watcher setup", steps 5
+   and 6. On scheduling failure, report the failure; do not claim recurring
+   monitoring is active.
+4. Confirm the cadence briefly and state that the user can change it.
+
+Each scheduled check reports the full lists in this session. A one-time check
+does not create or change the schedule. Change the frequency in place, and stop
+by clearing this session's automation.
 
 ### Durable prompt
 
-Include the configured login, absolute session state directory, selected cadence,
-and this instruction:
+Include the configured login, the absolute state directory of the session that
+holds the automation, the selected cadence, and, for a watcher, the owning
+session's ID. Add this instruction:
 
-> Run the pr-status-monitor skill's collection, classification, session-link,
-> persistence, and full-list reporting steps. This is a scheduled check, not
-> setup. Preserve the existing schedule and configured intervalMinutes. Run both
-> watches and show all in-scope authored PRs and all actionable review assignments,
-> including unchanged rows. Read-only: never change PRs or submit reviews.
+> Run the pr-status-monitor skill's "Each scheduled check" steps. This is a
+> scheduled check, not setup. Preserve the existing schedule and configured
+> intervalMinutes. Run both watches. In a watcher, message the owning session only
+> when something meaningful changed or needs the user, and then include all
+> in-scope authored PRs and all actionable review assignments, including
+> unchanged rows. Read-only: never change PRs or submit reviews.
+
+For a monitor in the owning session, replace the watcher sentence with "Show all
+in-scope authored PRs and all actionable review assignments, including unchanged
+rows."
 
 If scheduling tools are unavailable, run the immediate check and explain that
 automatic checks could not be enabled. Do not substitute a shell sleep loop.
